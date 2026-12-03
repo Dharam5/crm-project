@@ -1,0 +1,158 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Lead;
+use App\Models\Organization;
+use Illuminate\Support\Facades\DB;
+
+class WhatsappJourneyTriggerService
+{
+    public function enrollForNewLead(Lead $lead): int
+    {
+        return $this->enrollMatchingJourneys($lead, 'new_lead', null);
+    }
+
+    public function enrollForStatusChange(Lead $lead, string $toStatus): int
+    {
+        return $this->enrollMatchingJourneys($lead, 'status', $toStatus);
+    }
+
+    public function enrollForAiCallOutcome(Lead $lead, string $outcome): int
+    {
+        return $this->enrollMatchingJourneys($lead, 'ai_outcome', $outcome);
+    }
+
+    private function enrollMatchingJourneys(
+        Lead $lead,
+        string $event,
+        ?string $value
+    ): int {
+        if (!$lead->exists || (int) $lead->org_id < 1) {
+            return 0;
+        }
+
+        $org = Organization::query()
+            ->whereKey($lead->org_id)
+            ->where('is_active', true)
+            ->first();
+
+        $entitlements = app(OrganizationEntitlementService::class);
+
+        if (
+            !$org ||
+            !$entitlements->allows($org, 'whatsapp_journeys') ||
+            !$entitlements->allowsWhatsApp($org)
+        ) {
+            return 0;
+        }
+
+        return DB::transaction(function () use ($lead, $event, $value) {
+            $leadExists = DB::table('leads')
+                ->where('id', $lead->id)
+                ->where('org_id', $lead->org_id)
+                ->exists();
+
+            if (!$leadExists) {
+                return 0;
+            }
+
+            $journeys = DB::table('automation_journeys')
+                ->where('org_id', $lead->org_id)
+                ->where('journey_type', 'whatsapp_nurture')
+                ->where('is_active', true)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            $created = 0;
+
+            foreach ($journeys as $journey) {
+                $rules = json_decode((string) ($journey->rules ?? ''), true);
+
+                if (!is_array($rules)) {
+                    continue;
+                }
+
+                $matches = false;
+
+                if ($event === 'new_lead') {
+                    $matches = !empty($rules['trigger_new_lead']);
+                } elseif ($event === 'status') {
+                    $selected = $rules['trigger_statuses'] ?? [];
+                    $matches = is_array($selected)
+                        && in_array($value, $selected, true);
+                } elseif ($event === 'ai_outcome') {
+                    $selected = $rules['trigger_ai_outcomes'] ?? [];
+                    $matches = is_array($selected)
+                        && in_array($value, $selected, true);
+                }
+
+                if (!$matches) {
+                    continue;
+                }
+
+                $alreadyEnrolled = DB::table('automation_enrollments')
+                    ->where('org_id', $lead->org_id)
+                    ->where('journey_id', $journey->id)
+                    ->where('lead_id', $lead->id)
+                    ->exists();
+
+                if ($alreadyEnrolled) {
+                    continue;
+                }
+
+                $steps = DB::table('automation_journey_steps')
+                    ->where('journey_id', $journey->id)
+                    ->where('channel', 'whatsapp')
+                    ->orderBy('step_number')
+                    ->get();
+
+                if ($steps->isEmpty()) {
+                    continue;
+                }
+
+                $baseTime = now();
+
+                $enrollmentId = DB::table('automation_enrollments')
+                    ->insertGetId([
+                        'org_id' => $lead->org_id,
+                        'journey_id' => $journey->id,
+                        'lead_id' => $lead->id,
+                        'status' => 'active',
+                        'current_step' => 0,
+                        'next_run_at' => $baseTime->copy()->addHours(
+                            max(0, (int) $steps->first()->delay_hours)
+                        ),
+                        'stopped_at' => null,
+                        'stop_reason' => null,
+                        'created_at' => $baseTime,
+                        'updated_at' => $baseTime,
+                    ]);
+
+                foreach ($steps as $step) {
+                    $scheduledAt = $baseTime->copy()->addHours(
+                        max(0, (int) $step->delay_hours)
+                    );
+
+                    DB::table('automation_step_executions')->insert([
+                        'org_id' => $lead->org_id,
+                        'enrollment_id' => $enrollmentId,
+                        'step_id' => $step->id,
+                        'status' => 'pending',
+                        'scheduled_at' => $scheduledAt,
+                        'executed_at' => null,
+                        'wa_message_id' => null,
+                        'error_message' => null,
+                        'created_at' => $baseTime,
+                        'updated_at' => $baseTime,
+                    ]);
+                }
+
+                $created++;
+            }
+
+            return $created;
+        });
+    }
+}

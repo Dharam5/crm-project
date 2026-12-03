@@ -1,0 +1,122 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Lead;
+use App\Models\PhoneCallConsent;
+use App\Models\PhoneCallSuppression;
+use App\Services\PhoneCallEligibilityService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+
+class PhoneCallComplianceController extends Controller
+{
+    private function lead(Request $request, int $id): Lead
+    {
+        $user = $request->user();
+
+        abort_unless($user && $user->org_id, 403);
+
+        return Lead::query()
+            ->where('org_id', $user->org_id)
+            ->findOrFail($id);
+    }
+
+    public function revokeConsent(Request $request, int $id, PhoneCallEligibilityService $eligibility)
+    {
+        $lead = $this->lead($request, $id);
+
+        $data = $request->validate([
+            'source' => ['required', Rule::in(['inbound_call', 'inbound_message', 'customer_request', 'other'])],
+            'evidence_reference' => ['nullable', 'string', 'max:2000'],
+            'evidence_notes' => ['required', 'string', 'min:5', 'max:5000'],
+        ]);
+
+        $phone = $eligibility->normalizePhone($lead->phone);
+
+        if (!$phone) {
+            return back()->withErrors(['phone' => 'The lead has no valid phone number.']);
+        }
+
+        DB::transaction(function () use ($request, $lead, $data, $phone) {
+            $now = now();
+
+            PhoneCallConsent::create([
+                'org_id' => $lead->org_id,
+                'lead_id' => $lead->id,
+                'phone' => $phone,
+                'status' => 'revoked',
+                'source' => $data['source'],
+                'evidence_reference' => $data['evidence_reference'] ?? null,
+                'evidence_notes' => $data['evidence_notes'],
+                'revoked_at' => $now,
+                'recorded_by' => $request->user()->id,
+            ]);
+
+            $alreadySuppressed = PhoneCallSuppression::query()
+                ->where('org_id', $lead->org_id)
+                ->where('phone', $phone)
+                ->where('is_active', true)
+                ->exists();
+
+            if (!$alreadySuppressed) {
+                PhoneCallSuppression::create([
+                    'org_id' => $lead->org_id,
+                    'phone' => $phone,
+                    'reason' => 'customer_opt_out',
+                    'source' => $data['source'],
+                    'evidence_reference' => $data['evidence_reference'] ?? null,
+                    'notes' => $data['evidence_notes'],
+                    'is_active' => true,
+                    'suppressed_at' => $now,
+                    'recorded_by' => $request->user()->id,
+                ]);
+            }
+        });
+
+        return back()->with('success', 'Voice consent withdrawal recorded. Calls to this phone are blocked for this organization.');
+    }
+
+    public function addSuppression(Request $request, int $id, PhoneCallEligibilityService $eligibility)
+    {
+        $lead = $this->lead($request, $id);
+
+        $data = $request->validate([
+            'reason' => ['required', Rule::in(['internal_dnd', 'regulatory_dnd', 'other'])],
+            'source' => ['required', Rule::in(['inbound_call', 'inbound_message', 'customer_request', 'compliance_review', 'other'])],
+            'evidence_reference' => ['nullable', 'string', 'max:2000'],
+            'notes' => ['required', 'string', 'min:5', 'max:5000'],
+        ]);
+
+        $phone = $eligibility->normalizePhone($lead->phone);
+
+        if (!$phone) {
+            return back()->withErrors(['phone' => 'The lead has no valid phone number.']);
+        }
+
+        $alreadySuppressed = PhoneCallSuppression::query()
+            ->where('org_id', $lead->org_id)
+            ->where('phone', $phone)
+            ->where('is_active', true)
+            ->exists();
+
+        if ($alreadySuppressed) {
+            return back()->withErrors(['reason' => 'This phone number is already suppressed.']);
+        }
+
+        PhoneCallSuppression::create([
+            'org_id' => $lead->org_id,
+            'phone' => $phone,
+            'reason' => $data['reason'],
+            'source' => $data['source'],
+            'evidence_reference' => $data['evidence_reference'] ?? null,
+            'notes' => $data['notes'],
+            'is_active' => true,
+            'suppressed_at' => now(),
+            'recorded_by' => $request->user()->id,
+        ]);
+
+        return back()->with('success', 'Phone number added to the organization call suppression list.');
+    }
+}

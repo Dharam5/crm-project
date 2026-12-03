@@ -1,0 +1,23 @@
+[24-Nov-2026 07:48:54 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Services/DograhService.php on line 176
+[25-Nov-2026 07:03:01 UTC] PHP Parse error:  syntax error, unexpected fully qualified name "\Database", expecting "{" in database/migrations/2026_11_25_123000_add_phone_suppression_release_audit.php on line 3
+[25-Nov-2026 07:12:54 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Http/Controllers/LeadController.php on line 146
+[25-Nov-2026 07:13:21 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Http/Controllers/LeadController.php on line 146
+[25-Nov-2026 07:33:41 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Services/PhoneCallPolicyLock.php on line 17
+[25-Nov-2026 07:34:10 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Services/PhoneCallPolicyLock.php on line 17
+[25-Nov-2026 10:43:09 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 10:46:08 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 11:30:18 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 11:31:06 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 12:00:45 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 12:05:48 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 12:07:55 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 12:46:49 UTC] PHP Parse error:  syntax error, unexpected token "\", expecting "]" in routes/web.php on line 134
+[25-Nov-2026 12:48:31 UTC] PHP Parse error:  syntax error, unexpected token "\", expecting "]" in routes/web.php on line 134
+[25-Nov-2026 13:01:26 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[25-Nov-2026 13:13:30 UTC] PHP Warning:  The use statement with non-compound name 'RuntimeException' has no effect in database/migrations/2026_11_25_160000_add_durable_whatsapp_appointment_claims.php on line 7
+[26-Nov-2026 05:25:46 UTC] PHP Parse error:  syntax error, unexpected token "endif", expecting end of file in storage/framework/views/dbd2f6097858f37bb2404784dc9b79cc.php on line 405
+[27-Nov-2026 07:31:26 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Http/Controllers/LeadAppointmentController.php on line 403
+[28-Nov-2026 07:19:56 UTC] PHP Parse error:  Unclosed '[' on line 739 in app/Console/Commands/ProcessWhatsappJourneys.php on line 1139
+[29-Nov-2026 06:52:11 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Http/Controllers/FestiveWhatsappCampaignController.php on line 421
+[29-Nov-2026 06:52:21 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Http/Controllers/FestiveWhatsappCampaignController.php on line 421
+[29-Nov-2026 06:52:47 UTC] PHP Parse error:  syntax error, unexpected token "\" in app/Http/Controllers/FestiveWhatsappCampaignController.php on line 421

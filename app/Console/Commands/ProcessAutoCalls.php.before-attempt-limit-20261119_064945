@@ -1,0 +1,175 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Organization;
+use App\Models\Lead;
+use App\Models\CrmCall;
+use App\Services\DograhService;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+
+class ProcessAutoCalls extends Command
+{
+    protected $signature = 'crm:auto-calls {--limit=100}';
+
+    protected $description = 'Initiate exactly one initial AI call for each eligible new lead';
+
+    public function handle(DograhService $dograh): int
+    {
+        $started = 0;
+        $unknown = 0;
+
+        $limit = max(1, min(500, (int) $this->option('limit')));
+
+        foreach (Organization::where('is_active', true)->get() as $org) {
+            if ($started >= $limit) {
+                break;
+            }
+
+            $lock = Cache::lock('crm:auto-call-org-' . $org->id, 110);
+
+            if (!$lock->get()) {
+                continue;
+            }
+
+            try {
+                $cfg = is_array($org->dograh_config)
+                    ? $org->dograh_config
+                    : [];
+
+                $timezone = $cfg['calling_timezone'] ?? 'Asia/Kolkata';
+                $now = now($timezone);
+
+                $start = $cfg['calling_hours_start'] ?? '09:00';
+                $end = $cfg['calling_hours_end'] ?? '18:00';
+                $clock = $now->format('H:i');
+
+                $withinHours = $start <= $end
+                    ? ($clock >= $start && $clock <= $end)
+                    : ($clock >= $start || $clock <= $end);
+
+                if (!$withinHours) {
+                    continue;
+                }
+
+                // Use the same credential fallback as DograhService.
+                $apiKey = $cfg['api_key'] ?? config('services.dograh.api_key');
+                $agentId = $cfg['default_agent_id'] ?? config('services.dograh.agent_id');
+                $baseUrl = $cfg['base_url'] ?? config('services.dograh.base_url');
+
+                if (!$apiKey || !$agentId || !$baseUrl) {
+                    $this->warn("Organization {$org->id}: Dograh credentials incomplete.");
+                    continue;
+                }
+
+                $maxConcurrent = max(
+                    1,
+                    min(100, (int) ($cfg['max_concurrent'] ?? 1))
+                );
+
+                $active = CrmCall::where('org_id', $org->id)
+                    ->whereIn('status', ['dialing', 'ringing', 'in_progress'])
+                    ->count();
+
+                $slots = max(0, $maxConcurrent - $active);
+
+                if ($slots < 1) {
+                    continue;
+                }
+
+                // Leads without phone numbers cannot be called.
+                Lead::where('org_id', $org->id)
+                    ->where('ai_initial_call_status', 'pending')
+                    ->where(function ($query) {
+                        $query->whereNull('phone')
+                            ->orWhere('phone', '');
+                    })
+                    ->update([
+                        'ai_initial_call_status' => 'ineligible',
+                    ]);
+
+                $remaining = $limit - $started;
+
+                $leads = Lead::where('org_id', $org->id)
+                    ->where('ai_initial_call_status', 'pending')
+                    ->where('ai_initial_call_count', 0)
+                    ->whereNotNull('phone')
+                    ->where('phone', '!=', '')
+                    ->orderBy('created_at')
+                    ->limit(min($slots, $remaining))
+                    ->get();
+
+                foreach ($leads as $candidate) {
+                    if ($started >= $limit) {
+                        break 2;
+                    }
+
+                    // Atomically claim the lead before making the API request.
+                    $claimed = DB::transaction(function () use ($candidate) {
+                        $lead = Lead::whereKey($candidate->id)
+                            ->lockForUpdate()
+                            ->first();
+
+                        if (
+                            !$lead ||
+                            $lead->ai_initial_call_status !== 'pending' ||
+                            (int) $lead->ai_initial_call_count !== 0
+                        ) {
+                            return false;
+                        }
+
+                        $lead->forceFill([
+                            'ai_initial_call_status' => 'claimed',
+                            'ai_initial_call_count' => 1,
+                            'ai_initial_call_attempted_at' => now(),
+                        ])->save();
+
+                        return true;
+                    });
+
+                    if (!$claimed) {
+                        continue;
+                    }
+
+                    try {
+                        $dograh->initiateCall(
+                            $org,
+                            $candidate,
+                            'ai_initial'
+                        );
+
+                        $started++;
+                    } catch (\Throwable $e) {
+                        // Never retry automatically: the provider may have
+                        // accepted the request even if our connection failed.
+                        report($e);
+
+                        Lead::whereKey($candidate->id)
+                            ->where('org_id', $org->id)
+                            ->where('ai_initial_call_status', 'claimed')
+                            ->update([
+                                'ai_initial_call_status' => 'unknown',
+                                'ai_initial_call_outcome' => 'provider_result_unknown',
+                                'updated_at' => now(),
+                            ]);
+
+                        $unknown++;
+
+                        $this->error(
+                            "Lead {$candidate->id}: provider result unknown; no retry will be made."
+                        );
+                    }
+                }
+            } finally {
+                $lock->release();
+            }
+        }
+
+        $this->info("Initial AI calls started: {$started}");
+        $this->info("Uncertain provider results: {$unknown}");
+
+        return self::SUCCESS;
+    }
+}

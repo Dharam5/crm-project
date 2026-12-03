@@ -1,0 +1,50 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Organization;
+use Carbon\Carbon;
+use Throwable;
+
+class CallingHoursPolicyService
+{
+    public function check(Organization $org): array
+    {
+        $config = $org->dograh_config ?? [];
+
+        $start = $config['calling_hours_start'] ?? null;
+        $end = $config['calling_hours_end'] ?? null;
+        $timezone = $config['calling_timezone'] ?? null;
+
+        if (!$start || !$end || !$timezone) {
+            return ['allowed' => false, 'reason' => 'calling_hours_not_configured'];
+        }
+
+        try {
+            $now = Carbon::now($timezone);
+        } catch (Throwable) {
+            return ['allowed' => false, 'reason' => 'invalid_calling_timezone'];
+        }
+
+        if (
+            !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $start) ||
+            !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $end) ||
+            $start === $end
+        ) {
+            return ['allowed' => false, 'reason' => 'invalid_calling_hours'];
+        }
+
+        $current = $now->format('H:i');
+
+        $allowed = $start < $end
+            ? ($current >= $start && $current < $end)
+            : ($current >= $start || $current < $end);
+
+        return [
+            'allowed' => $allowed,
+            'reason' => $allowed ? 'within_calling_hours' : 'outside_calling_hours',
+            'timezone' => $timezone,
+            'local_time' => $current,
+        ];
+    }
+}

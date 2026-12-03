@@ -1,0 +1,4 @@
+<?php
+namespace App\Http\Controllers;
+use App\Models\Lead;use App\Models\FollowUpReminder;use Illuminate\Http\Request;
+class ReminderController extends Controller {public function index(Request $r){$leads=Lead::where('org_id',$r->user()->org_id)->whereNotNull('next_follow_up_at')->orderBy('next_follow_up_at')->with('assignee')->paginate(30);return view('reminders.index',compact('leads'));}public function store(Request $r,Lead $lead){abort_unless($lead->org_id===$r->user()->org_id,404);$d=$r->validate(['next_follow_up_at'=>'required|date|after:now']);$lead->update(['next_follow_up_at'=>$d['next_follow_up_at'],'follow_up_notified_at'=>null]);FollowUpReminder::updateOrCreate(['lead_id'=>$lead->id,'due_at'=>$d['next_follow_up_at']],['org_id'=>$lead->org_id,'user_id'=>$lead->assigned_to,'sent_at'=>null,'channel'=>'email']);return back()->with('success','Follow-up reminder scheduled.');}}

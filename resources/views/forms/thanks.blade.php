@@ -1,0 +1,1 @@
+<!doctype html><html><head><script src="https://cdn.tailwindcss.com"></script></head><body class="bg-slate-100 min-h-screen flex items-center justify-center"><div class="bg-white rounded-xl p-10 text-center"><h1 class="text-2xl font-bold">Thank you!</h1><p class="text-slate-600 mt-2">Your details have been submitted successfully.</p></div></body></html>

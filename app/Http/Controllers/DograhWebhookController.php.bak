@@ -1,0 +1,187 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\CrmCall;
+use App\Models\LeadStatusHistory;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class DograhWebhookController extends Controller
+{
+    public function receive(Request $request)
+    {
+        // Verify the centrally managed signature before processing any webhook data.
+        $secret = config('services.dograh.webhook_secret');
+
+        if (!$secret) {
+            return response()->json(['error' => 'Webhook signing secret is not configured'], 503);
+        }
+
+        $signature = $request->header('X-Dograh-Signature')
+            ?? $request->header('X-Webhook-Signature');
+
+        $expected = hash_hmac('sha256', $request->getContent(), $secret);
+        $provided = preg_replace('/^sha256=/', '', (string) $signature);
+
+        if (!$signature || !hash_equals($expected, $provided)) {
+            return response()->json(['error' => 'Invalid signature'], 403);
+        }
+
+        $callId = $request->input('call_id')
+            ?? $request->input('id')
+            ?? data_get($request->all(), 'data.call_id');
+
+        $event = $request->input('event') ?? $request->input('type');
+
+        if (!$callId) {
+            return response()->json(['ok' => true, 'ignored' => 'missing_call_id']);
+        }
+
+        $call = CrmCall::where('dograh_call_id', (string) $callId)->first();
+
+        if (!$call) {
+            return response()->json(['ok' => true, 'ignored' => 'unknown_call']);
+        }
+
+        $map = [
+            'call.created' => 'dialing',
+            'call.ringing' => 'ringing',
+            'call.answered' => 'in_progress',
+            'call.completed' => 'completed',
+            'call.failed' => 'failed',
+            'call.no_answer' => 'no-answer',
+            'call.busy' => 'busy',
+            'call.voicemail' => 'voicemail',
+        ];
+
+        $status = $map[$event] ?? $request->input('status');
+        $allowed = ['dialing', 'ringing', 'in_progress', 'completed', 'failed', 'no-answer', 'busy', 'voicemail'];
+        $data = [];
+
+        if (in_array($status, $allowed, true)) {
+            $data['status'] = $status;
+        }
+
+        $transcript = $request->input('transcript', data_get($request->all(), 'data.transcript'));
+        $summary = $request->input('ai_summary', $request->input('summary', data_get($request->all(), 'data.summary')));
+        $outcome = $request->input('outcome', data_get($request->all(), 'data.outcome'));
+
+        foreach ([
+            'duration_sec' => 'duration',
+            'recording_url' => 'recording_url',
+            'gathered_context' => 'context',
+        ] as $field => $input) {
+            $value = $request->input($input, data_get($request->all(), 'data.' . $input));
+            if ($value !== null) {
+                $data[$field] = $value;
+            }
+        }
+
+        if ($transcript !== null) {
+            $data['transcript'] = $transcript;
+        }
+        if ($summary !== null) {
+            $data['ai_summary'] = $summary;
+        }
+        if ($outcome !== null) {
+            $data['outcome'] = is_scalar($outcome) ? (string) $outcome : json_encode($outcome);
+        }
+
+        if ($request->has('duration') && !$request->has('duration_sec')) {
+            $data['duration_sec'] = max(0, (int) $request->input('duration'));
+        }
+
+        DB::transaction(function () use ($call, $data, $status, $transcript, $summary, $outcome, $request) {
+            if ($data) {
+                $call->update($data);
+            }
+
+            $relatedLead = $call->lead;
+            if (!$relatedLead) {
+                return;
+            }
+
+            // Serialize AI updates against manual, pipeline and appointment transitions.
+            $lead = \App\Models\Lead::where('org_id', $relatedLead->org_id)
+                ->lockForUpdate()
+                ->find($relatedLead->id);
+
+            if (!$lead) {
+                return;
+            }
+
+            if ($call->initiated_by === 'ai_initial') {
+                $finalOutcomes = ['completed', 'failed', 'no-answer', 'busy', 'voicemail'];
+                $final = in_array($status, $finalOutcomes, true);
+                $wasAlreadyFinal = in_array(
+                    (string) $lead->ai_initial_call_status,
+                    $finalOutcomes,
+                    true
+                );
+                $leadUpdate = [];
+                if ($final) {
+                    $leadUpdate['ai_initial_call_status'] = $status === 'completed' ? 'completed' : $status;
+                    $leadUpdate['ai_initial_call_completed_at'] = now();
+                }
+                if ($outcome !== null) {
+                    $leadUpdate['ai_initial_call_outcome'] = is_scalar($outcome) ? (string) $outcome : json_encode($outcome);
+                }
+                if ($leadUpdate) {
+                    $lead->forceFill($leadUpdate)->save();
+                }
+
+                if ($final && !$wasAlreadyFinal) {
+                    app(\App\Services\WhatsappJourneyTriggerService::class)
+                        ->enrollForAiCallOutcome($lead, $status);
+                }
+            }
+
+            // A call result alone never changes the CRM sales status.
+            // Only an explicit AI-proposed status accompanied by conversation evidence may do so.
+            $proposedStatus = $request->input('lead_status', data_get($request->all(), 'data.lead_status'));
+            $validStatuses = [
+                'new_lead', 'qualified', 'not_qualified', 'booked',
+            ];
+            $hasConversationEvidence = !empty($transcript) || !empty($summary);
+
+            if (
+                $call->initiated_by === 'ai_initial' &&
+                $status === 'completed' &&
+                $hasConversationEvidence &&
+                in_array($proposedStatus, $validStatuses, true) &&
+                $lead->lead_status !== $proposedStatus
+            ) {
+                $old = $lead->lead_status ?: 'new_lead';
+                $legacyStage = [
+                    'new_lead' => 'new',
+                    'qualified' => 'qualified',
+                    'not_qualified' => 'lost',
+                    'booked' => 'won',
+                ][$proposedStatus];
+
+                $lead->update([
+                    'lead_status' => $proposedStatus,
+                    'stage' => $legacyStage,
+                ]);
+
+                LeadStatusHistory::create([
+                    'lead_id' => $lead->id,
+                    'org_id' => $lead->org_id,
+                    'changed_by' => null,
+                    'from_status' => $old,
+                    'to_status' => $proposedStatus,
+                    'changed_at' => now(),
+                    'change_source' => 'ai_conversation',
+                    'change_reason' => is_string($summary) ? $summary : 'Status inferred from completed AI customer conversation.',
+                    'conversation_reference' => (string) $call->dograh_call_id,
+                ]);
+
+                app(\App\Services\WhatsappJourneyTriggerService::class)
+                    ->enrollForStatusChange($lead, $proposedStatus);
+            }
+        });
+
+        return response()->json(['ok' => true]);
+    }
+}

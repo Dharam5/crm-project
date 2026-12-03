@@ -1,0 +1,366 @@
+@extends('layouts.app')
+@section('title', $lead->name)
+@section('heading', 'Lead Details')
+@section('content')
+
+@php
+$statusLabels = [
+    'new_lead'             => 'New Lead',
+    'qualified'            => 'Qualified',
+    'not_qualified'        => 'Not Qualified',
+    'site_visit_scheduled' => 'Site Visit Scheduled',
+    'site_visit_completed' => 'Site Visit Completed',
+    'booked'               => 'Booked',
+];
+$statusColors = [
+    'new_lead'             => 'bg-blue-100 text-blue-800',
+    'qualified'            => 'bg-green-100 text-green-800',
+    'not_qualified'        => 'bg-red-100 text-red-700',
+    'site_visit_scheduled' => 'bg-yellow-100 text-yellow-800',
+    'site_visit_completed' => 'bg-purple-100 text-purple-800',
+    'booked'               => 'bg-emerald-100 text-emerald-800',
+];
+$score = $lead->score ?? 0;
+$tier  = $score >= 75 ? 'HOT' : ($score >= 50 ? 'WARM' : ($score >= 25 ? 'COLD' : 'JUNK'));
+$tierColor = ['HOT'=>'text-green-700 bg-green-50','WARM'=>'text-yellow-700 bg-yellow-50','COLD'=>'text-orange-700 bg-orange-50','JUNK'=>'text-slate-500 bg-slate-50'][$tier];
+@endphp
+
+{{-- Header --}}
+<div class="flex flex-wrap justify-between gap-4 mb-5">
+    <div class="flex items-center gap-4">
+        <div>
+            <div class="flex items-center gap-3 flex-wrap">
+                <h1 class="text-2xl font-bold">{{ $lead->name }}</h1>
+                <span class="text-sm px-3 py-1 rounded-full {{ $statusColors[$lead->lead_status ?? 'new_lead'] ?? 'bg-slate-100 text-slate-700' }}">
+                    {{ $statusLabels[$lead->lead_status ?? 'new_lead'] ?? 'New Lead' }}
+                </span>
+                <span class="text-sm font-bold px-3 py-1 rounded-full {{ $tierColor }}">
+                    {{ $tier }} {{ $score }}/100
+                </span>
+            </div>
+            <p class="text-slate-500 text-sm mt-1">{{ $lead->phone }} @if($lead->email) · {{ $lead->email }} @endif · Lead #{{ $lead->id }}</p>
+        </div>
+    </div>
+    <div class="flex gap-2 flex-wrap">
+        @if(auth()->user()->role==='owner'||auth()->user()->role==='admin'||in_array('calls.initiate',auth()->user()->permissions??[]))
+        <form method="post" action="{{ route('leads.call', $lead) }}">
+            @csrf
+            <button class="bg-blue-700 text-white px-4 py-2 rounded-lg text-sm font-medium">📞 Manual call</button>
+        </form>
+        @endif
+        <a href="{{ route('centers.index', ['center'=>'appointments']).'?lead_id='.$lead->id }}"
+           class="bg-yellow-600 text-white px-4 py-2 rounded-lg text-sm font-medium">📅 Schedule visit</a>
+        <a href="{{ route('leads.index') }}" class="border px-4 py-2 rounded-lg text-sm">← Back</a>
+    </div>
+</div>
+
+<div class="grid lg:grid-cols-3 gap-5 mb-5">
+
+    {{-- ── Col 1: Lead info ─────────────────────────────────────────── --}}
+    <div class="space-y-5">
+        <form method="post" action="{{ route('leads.update', $lead) }}" class="bg-white border rounded-xl p-5">
+            @csrf @method('put')
+            <h2 class="font-semibold mb-4">Lead Information</h2>
+            <div class="space-y-3">
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Full name</label>
+                    <input name="name" value="{{ $lead->name }}" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Phone</label>
+                    <input name="phone" value="{{ $lead->phone }}" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Email</label>
+                    <input name="email" value="{{ $lead->email }}" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                    <div>
+                        <label class="text-xs font-medium text-slate-700">City</label>
+                        <input name="location_city" value="{{ $lead->location_city }}" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                    </div>
+                    <div>
+                        <label class="text-xs font-medium text-slate-700">State</label>
+                        <input name="location_state" value="{{ $lead->location_state }}" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                    </div>
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Property interest</label>
+                    <input value="{{ $lead->property_requirement }}" readonly class="mt-1 w-full border rounded-lg p-2 text-sm bg-slate-50">
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Buying timeframe</label>
+                    <input value="{{ $lead->buying_timeframe }}" readonly class="mt-1 w-full border rounded-lg p-2 text-sm bg-slate-50">
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Lead score (manual override)</label>
+                    <input type="number" name="score" value="{{ $lead->score }}" min="0" max="100" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Assign to</label>
+                    <select name="assigned_to" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                        <option value="">Unassigned</option>
+                        @foreach($teamMembers as $u)
+                        <option value="{{ $u->id }}" @selected($lead->assigned_to == $u->id)>{{ $u->name }}</option>
+                        @endforeach
+                    </select>
+                </div>
+                <div>
+                    <label class="text-xs font-medium text-slate-700">Next follow-up</label>
+                    <input type="datetime-local" name="next_follow_up_at" value="{{ $lead->next_follow_up_at?->format('Y-m-d\TH:i') }}" class="mt-1 w-full border rounded-lg p-2 text-sm">
+                </div>
+            </div>
+            <button class="mt-4 bg-slate-900 text-white px-4 py-2 rounded-lg text-sm w-full">Save changes</button>
+        </form>
+
+        {{-- Score signals --}}
+        @if(isset($scoreSignals) && $scoreSignals->count())
+        <div class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">Lead Score Breakdown</h2>
+            <div class="space-y-2">
+                @foreach($scoreSignals as $sig)
+                <div class="flex justify-between items-center text-sm">
+                    <span class="text-slate-600 capitalize">{{ str_replace('_',' ',$sig->signal) }}</span>
+                    <span class="font-semibold {{ $sig->points > 0 ? 'text-green-700' : 'text-red-700' }}">
+                        {{ $sig->points > 0 ? '+' : '' }}{{ $sig->points }}
+                    </span>
+                </div>
+                @endforeach
+                <div class="border-t pt-2 flex justify-between font-bold">
+                    <span>Total score</span>
+                    <span class="{{ $tierColor }} px-2 py-0.5 rounded text-sm">{{ $score }} — {{ $tier }}</span>
+                </div>
+            </div>
+        </div>
+        @endif
+    </div>
+
+    {{-- ── Col 2: Status + AI call + history ───────────────────────── --}}
+    <div class="space-y-5">
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">Lead Status</h2>
+            <p class="text-xs text-slate-500 mb-3">AI changes status only when real customer conversation provides evidence. No answer or busy leaves status unchanged.</p>
+            <form method="post" action="{{ route('leads.status', $lead) }}" class="space-y-2">
+                @csrf @method('patch')
+                <select name="lead_status" class="w-full border rounded-lg p-2 text-sm">
+                    @foreach($statusLabels as $key => $label)
+                    <option value="{{ $key }}" @selected(($lead->lead_status ?: 'new_lead') === $key)>{{ $label }}</option>
+                    @endforeach
+                </select>
+                <input name="change_reason" class="w-full border rounded-lg p-2 text-sm" placeholder="Reason for change (optional)">
+                <button class="w-full bg-blue-700 text-white px-4 py-2 rounded-lg text-sm">Update status</button>
+            </form>
+        </section>
+
+        {{-- AI Call status --}}
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">AI Initial Call</h2>
+            @php
+            $aiStatus = $lead->ai_initial_call_status ?? 'not_applicable';
+            $aiStatusColors = ['pending'=>'bg-blue-100 text-blue-800','initiated'=>'bg-yellow-100 text-yellow-800','completed'=>'bg-green-100 text-green-800','no-answer'=>'bg-slate-100 text-slate-700','failed'=>'bg-red-100 text-red-700','ineligible'=>'bg-orange-100 text-orange-700','not_applicable'=>'bg-slate-100 text-slate-500'];
+            @endphp
+            <div class="flex justify-between items-center mb-2">
+                <span class="text-sm text-slate-600">Status</span>
+                <span class="text-xs px-2 py-0.5 rounded-full {{ $aiStatusColors[$aiStatus] ?? 'bg-slate-100 text-slate-700' }}">{{ ucfirst(str_replace(['-','_'],' ',$aiStatus)) }}</span>
+            </div>
+            <div class="flex justify-between items-center mb-2">
+                <span class="text-sm text-slate-600">Attempts</span>
+                <span class="font-semibold">{{ $lead->ai_initial_call_count ?? 0 }} / 1</span>
+            </div>
+            @if($lead->ai_initial_call_attempted_at)
+            <div class="flex justify-between items-center mb-2">
+                <span class="text-sm text-slate-600">Attempted at</span>
+                <span class="text-xs text-slate-500">{{ $lead->ai_initial_call_attempted_at->format('d M, h:i A') }}</span>
+            </div>
+            @endif
+            @if($lead->ai_initial_call_outcome)
+            <div class="mt-2 p-2 bg-slate-50 rounded text-xs text-slate-700">
+                Outcome: {{ $lead->ai_initial_call_outcome }}
+            </div>
+            @endif
+            <div class="mt-3 text-xs text-slate-500 bg-amber-50 border border-amber-200 rounded p-2">
+                One-time rule: AI never re-dials or follows up. Subsequent contact via WhatsApp or manual call only.
+            </div>
+        </section>
+
+        {{-- Phone Call Consent & DND --}}
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">Phone Call Consent & DND</h2>
+
+            <div class="flex justify-between items-center mb-3">
+                <span class="text-sm text-slate-600">Active phone suppression</span>
+                <span class="text-xs px-2 py-1 rounded-full {{ $phoneCallSuppressed ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700' }}">
+                    {{ $phoneCallSuppressed ? 'Blocked' : 'Not blocked' }}
+                </span>
+            </div>
+
+            <h3 class="text-sm font-semibold mb-2">Consent evidence</h3>
+            @forelse($phoneCallConsents as $consent)
+                <div class="border rounded-lg p-3 mb-2 text-xs">
+                    <div class="flex justify-between gap-2">
+                        <strong>{{ ucfirst($consent->status) }}</strong>
+                        <span class="text-slate-500">{{ $consent->created_at?->format('d M Y, h:i A') }}</span>
+                    </div>
+                    <div class="text-slate-600 mt-1">Source: {{ $consent->source }}</div>
+                    @if($consent->evidence_reference)
+                        <div class="text-slate-600 break-all">Reference: {{ $consent->evidence_reference }}</div>
+                    @endif
+                    @if($consent->evidence_notes)
+                        <p class="text-slate-600 mt-1 whitespace-pre-line">{{ $consent->evidence_notes }}</p>
+                    @endif
+                </div>
+            @empty
+                <p class="text-sm text-slate-500 mb-3">No phone-call consent evidence recorded. AI calls remain blocked.</p>
+            @endforelse
+
+            @if(!$phoneCallSuppressed)
+                <form method="POST" action="{{ route('leads.phone-consent.revoke', $lead->id) }}" class="border-t pt-3 mt-3 space-y-2">
+                    @csrf
+                    <h3 class="text-sm font-semibold">Record customer opt-out / revoke consent</h3>
+                    <select name="source" required class="w-full border rounded-lg p-2 text-sm">
+                        <option value="">Select opt-out source</option>
+                        <option value="inbound_call">Inbound call</option>
+                        <option value="inbound_message">Inbound message</option>
+                        <option value="customer_request">Customer request</option>
+                        <option value="other">Other</option>
+                    </select>
+                    <input name="evidence_reference" class="w-full border rounded-lg p-2 text-sm" placeholder="Evidence reference (optional)">
+                    <textarea name="evidence_notes" required minlength="5" maxlength="5000" class="w-full border rounded-lg p-2 text-sm" placeholder="Record how and when the customer opted out"></textarea>
+                    <button class="bg-red-600 text-white rounded-lg px-3 py-2 text-sm">Revoke consent and block calls</button>
+                </form>
+            @endif
+
+            @if(!$phoneCallSuppressed)
+                <form method="POST" action="{{ route('leads.phone-suppression.store', $lead->id) }}" class="border-t pt-3 mt-3 space-y-2">
+                    @csrf
+                    <h3 class="text-sm font-semibold">Add internal / regulatory DND</h3>
+                    <select name="reason" required class="w-full border rounded-lg p-2 text-sm">
+                        <option value="">Select suppression reason</option>
+                        <option value="internal_dnd">Internal DND</option>
+                        <option value="regulatory_dnd">Regulatory DND</option>
+                        <option value="other">Other</option>
+                    </select>
+                    <select name="source" required class="w-full border rounded-lg p-2 text-sm">
+                        <option value="">Select source</option>
+                        <option value="inbound_call">Inbound call</option>
+                        <option value="inbound_message">Inbound message</option>
+                        <option value="customer_request">Customer request</option>
+                        <option value="compliance_review">Compliance review</option>
+                        <option value="other">Other</option>
+                    </select>
+                    <input name="evidence_reference" class="w-full border rounded-lg p-2 text-sm" placeholder="Evidence reference (optional)">
+                    <textarea name="notes" required minlength="5" maxlength="5000" class="w-full border rounded-lg p-2 text-sm" placeholder="Reason and supporting details"></textarea>
+                    <button class="bg-slate-800 text-white rounded-lg px-3 py-2 text-sm">Add call suppression</button>
+                </form>
+            @endif
+        </section>
+
+        {{-- Status history --}}
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">Status History</h2>
+            @forelse($lead->statusHistory ?? [] as $h)
+            <div class="text-sm py-2 border-b last:border-0">
+                <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-slate-500">{{ $statusLabels[$h->from_status] ?? 'Created' }}</span>
+                    <span class="text-slate-400">→</span>
+                    <strong>{{ $statusLabels[$h->to_status] ?? $h->to_status }}</strong>
+                </div>
+                <div class="text-xs text-slate-400 mt-0.5">
+                    {{ $h->user?->name ?? ($h->change_source === 'ai_conversation' ? 'AI' : 'System') }}
+                    · {{ \Carbon\Carbon::parse($h->changed_at)->format('d M Y, h:i A') }}
+                    @if($h->change_reason) · {{ $h->change_reason }} @endif
+                </div>
+            </div>
+            @empty
+            <p class="text-sm text-slate-500">No status changes yet.</p>
+            @endforelse
+        </section>
+    </div>
+
+    {{-- ── Col 3: Meta attribution + CAPI ──────────────────────────── --}}
+    <div class="space-y-5">
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">Meta Ads Attribution</h2>
+            <div class="space-y-2 text-sm">
+                @foreach([
+                    'Platform'      => $lead->meta_platform,
+                    'Campaign'      => $lead->meta_campaign_name,
+                    'Ad Set'        => $lead->meta_adset_name,
+                    'Ad'            => $lead->meta_ad_name,
+                    'Form'          => $lead->meta_form_name,
+                    'Organic'       => is_null($lead->meta_is_organic) ? null : ($lead->meta_is_organic ? 'Yes' : 'No'),
+                    'Lead created'  => $lead->meta_created_time,
+                ] as $label => $value)
+                @if($value)
+                <div class="flex justify-between gap-2">
+                    <span class="text-slate-500">{{ $label }}</span>
+                    <span class="font-medium text-right max-w-[55%] truncate" title="{{ $value }}">{{ $value }}</span>
+                </div>
+                @endif
+                @endforeach
+            </div>
+            <div class="mt-3 text-xs text-slate-400 border-t pt-2">
+                Meta Lead ID: {{ $lead->meta_lead_id ?: '—' }}
+            </div>
+        </section>
+
+        {{-- CAPI events for this lead --}}
+        @if(isset($capiEvents) && $capiEvents->count())
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">CAPI Event History</h2>
+            @foreach($capiEvents as $e)
+            <div class="flex justify-between items-center py-1.5 border-b last:border-0 text-sm">
+                <span class="font-mono text-xs text-blue-800 bg-blue-50 px-2 py-0.5 rounded">{{ $e->event_name }}</span>
+                <span class="text-xs {{ match($e->status){'sent'=>'text-green-700','pending'=>'text-yellow-700','processing'=>'text-blue-700','failed'=>'text-red-700','unknown'=>'text-orange-700','skipped'=>'text-slate-500',default=>'text-slate-500'} }}">{{ $e->status === 'unknown' ? 'Unknown — verify delivery' : ucfirst($e->status) }}</span>
+                <span class="text-xs text-slate-400">{{ $e->sent_at ? \Carbon\Carbon::parse($e->sent_at)->format('d M') : 'Pending' }}</span>
+            </div>
+            @endforeach
+        </section>
+        @endif
+
+        {{-- Appointments for this lead --}}
+        @if(isset($appointments) && $appointments->count())
+        <section class="bg-white border rounded-xl p-5">
+            <h2 class="font-semibold mb-3">Site Visits</h2>
+            @foreach($appointments as $a)
+            <div class="py-2 border-b last:border-0 text-sm">
+                <div class="flex justify-between">
+                    <span class="font-medium">{{ \Carbon\Carbon::parse($a->starts_at)->format('d M Y, h:i A') }}</span>
+                    <span class="text-xs px-2 py-0.5 rounded-full {{ match($a->status){'completed'=>'bg-green-100 text-green-800','no_show'=>'bg-red-100 text-red-700',default=>'bg-yellow-100 text-yellow-800'} }}">{{ ucfirst(str_replace('_',' ',$a->status)) }}</span>
+                </div>
+                @if($a->location)<div class="text-xs text-slate-500 mt-0.5">📍 {{ $a->location }}</div>@endif
+            </div>
+            @endforeach
+        </section>
+        @endif
+    </div>
+</div>
+
+{{-- Call history --}}
+<section class="bg-white border rounded-xl p-5 mb-5">
+    <h2 class="font-semibold mb-4">Call History</h2>
+    @forelse($lead->calls as $call)
+    <div class="border-b py-3 flex justify-between gap-4">
+        <div>
+            <a class="font-medium text-blue-700" href="{{ route('calls.show', $call) }}">
+                {{ ucfirst($call->status) }} · {{ ucfirst(str_replace('_',' ',$call->initiated_by)) }}
+            </a>
+            <div class="text-xs text-slate-500 mt-0.5">
+                {{ $call->created_at->format('d M Y, h:i A') }} · {{ $call->duration_sec ?? 0 }}s
+                @if($call->dograh_call_id) · ID: {{ $call->dograh_call_id }} @endif
+            </div>
+            @if($call->ai_summary)
+            <p class="text-sm text-slate-700 mt-2 bg-slate-50 rounded p-2">{{ $call->ai_summary }}</p>
+            @endif
+        </div>
+        <span class="text-xs px-2 py-0.5 h-fit rounded-full whitespace-nowrap
+            {{ match($call->status){ 'completed'=>'bg-green-100 text-green-800','dialing'=>'bg-yellow-100 text-yellow-800','no-answer'=>'bg-slate-100 text-slate-700','failed'=>'bg-red-100 text-red-700',default=>'bg-slate-100 text-slate-700' } }}">
+            {{ ucfirst($call->status) }}
+        </span>
+    </div>
+    @empty
+    <p class="text-slate-500 text-sm">No calls recorded yet.</p>
+    @endforelse
+</section>
+
+@endsection

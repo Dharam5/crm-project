@@ -1,0 +1,120 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Organization;
+use App\Models\WhatsappConversation;
+use App\Models\WhatsappMessage;
+use App\Services\OrganizationEntitlementService;
+use App\Services\WhatsappCloudService;
+use App\Services\WhatsappPhoneNumberService;
+use Carbon\Carbon;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Throwable;
+
+class ProcessAppointmentAutomation extends Command
+{
+    protected $signature = 'crm:appointment-automation';
+
+    protected $description = 'Send consent-checked appointment reminders and detect no-shows';
+
+    public function handle(): int
+    {
+        $this->warn('Appointment WhatsApp automation is paused pending approved-template 24h/3h implementation and manual RM No Show integration.');
+        return self::SUCCESS;
+    }
+
+    private function findEligibleConversation(
+        int $orgId,
+        int $leadId,
+        string $phone
+    ): ?WhatsappConversation {
+        $phoneService = app(WhatsappPhoneNumberService::class);
+        $canonicalPhone = $phoneService->normalizeLeadPhone($phone);
+
+        if ($canonicalPhone === null) {
+            return null;
+        }
+
+        $conversation = WhatsappConversation::query()
+            ->where('org_id', $orgId)
+            ->where('lead_id', $leadId)
+            ->where('customer_opted_in', true)
+            ->get()
+            ->first(fn ($candidate) =>
+                $phoneService->normalizeWhatsAppId(
+                    (string) $candidate->wa_id
+                ) === $canonicalPhone
+            );
+
+        if (!$conversation) {
+            return null;
+        }
+
+        if (!$phoneService->hasVerifiedWhatsAppIdConsent(
+            $orgId,
+            (string) $conversation->wa_id
+        )) {
+            return null;
+        }
+
+        return $conversation;
+    }
+
+    private function isConfirmedOutboundMessage(
+        mixed $message,
+        int $orgId,
+        int $conversationId
+    ): bool {
+        return $message instanceof WhatsappMessage
+            && (int) $message->org_id === $orgId
+            && (int) $message->conversation_id === $conversationId
+            && $message->direction === 'outbound'
+            && is_string($message->wamid)
+            && trim($message->wamid) !== '';
+    }
+
+    private function markReminderUnknown(int $orgId, int $appointmentId): void
+    {
+        try {
+            DB::table('appointments')
+                ->where('id', $appointmentId)
+                ->where('org_id', $orgId)
+                ->where('reminder_status', 'processing')
+                ->update([
+                    'reminder_status' => 'unknown',
+                    'updated_at' => now(),
+                ]);
+        } catch (Throwable $e) {
+            Log::error('Appointment reminder claim could not be marked unknown.', [
+                'org_id' => $orgId,
+                'appointment_id' => $appointmentId,
+                'exception_class' => get_class($e),
+            ]);
+        }
+    }
+
+    private function markRecoveryUnknown(int $orgId, int $appointmentId): void
+    {
+        try {
+            DB::table('no_show_recoveries')
+                ->where('org_id', $orgId)
+                ->where('appointment_id', $appointmentId)
+                ->where('status', 'processing')
+                ->update([
+                    'status' => 'unknown',
+                    'updated_at' => now(),
+                ]);
+        } catch (Throwable $e) {
+            Log::error('Appointment recovery claim could not be marked unknown.', [
+                'org_id' => $orgId,
+                'appointment_id' => $appointmentId,
+                'exception_class' => get_class($e),
+            ]);
+        }
+    }
+}

@@ -1,0 +1,489 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Organization;
+use App\Models\WhatsappConversation;
+use App\Models\WhatsappMessage;
+use App\Services\OrganizationEntitlementService;
+use App\Services\WhatsappCloudService;
+use App\Services\WhatsappPhoneNumberService;
+use Carbon\Carbon;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Throwable;
+
+class ProcessAppointmentAutomation extends Command
+{
+    protected $signature = 'crm:appointment-automation';
+
+    protected $description = 'Send consent-checked appointment reminders and detect no-shows';
+
+    public function handle(
+        WhatsappCloudService $wa,
+        OrganizationEntitlementService $entitlements
+    ): int {
+        if (!Schema::hasTable('appointments') || !Schema::hasTable('leads')) {
+            return self::SUCCESS;
+        }
+
+        $remindersSent = 0;
+        $noShowsDetected = 0;
+        $recoveriesSent = 0;
+
+        // Durable reminders are disabled until their claim columns exist.
+        $reminderClaimsReady = Schema::hasColumn('appointments', 'reminder_status')
+            && Schema::hasColumn('appointments', 'reminder_attempted_at')
+            && Schema::hasColumn('appointments', 'reminder_sent_at');
+
+        // A recovery send is unsafe until the unique appointment claim exists.
+        $recoveryClaimsReady = false;
+
+        if (Schema::hasTable('no_show_recoveries')
+            && Schema::hasColumn('no_show_recoveries', 'appointment_id')) {
+            try {
+                $recoveryIndex = DB::select(
+                    'SHOW INDEX FROM `no_show_recoveries` WHERE `Key_name` = ?',
+                    ['no_show_recoveries_appointment_id_unique']
+                );
+
+                $recoveryClaimsReady = !empty($recoveryIndex);
+            } catch (Throwable $e) {
+                Log::warning('Appointment recovery claim readiness could not be verified.', [
+                    'exception_class' => get_class($e),
+                ]);
+            }
+        }
+
+        foreach (Organization::where('is_active', true)->get() as $org) {
+            $lock = Cache::lock('crm:appt-auto-org-' . $org->id, 110);
+
+            if (!$lock->get()) {
+                continue;
+            }
+
+            try {
+                $canSendReminders = $entitlements->allows(
+                    $org,
+                    'appointment_whatsapp_reminders'
+                ) && $entitlements->allowsWhatsApp($org);
+
+                $canSendRecovery = $entitlements->allows(
+                    $org,
+                    'missed_visit_whatsapp_recovery'
+                ) && $entitlements->allowsWhatsApp($org);
+
+                /*
+                 * REMINDERS
+                 * Claim pending -> processing before contacting Meta.
+                 * A processing/unknown claim is never automatically retried.
+                 */
+                if ($canSendReminders && $reminderClaimsReady) {
+                    $upcoming = DB::table('appointments as a')
+                        ->join('leads as l', function ($join) {
+                            $join->on('l.id', '=', 'a.lead_id')
+                                ->on('l.org_id', '=', 'a.org_id');
+                        })
+                        ->where('a.org_id', $org->id)
+                        ->whereIn('a.status', ['scheduled', 'confirmed'])
+                        ->whereBetween('a.starts_at', [
+                            now()->addHours(20),
+                            now()->addHours(28),
+                        ])
+                        ->whereNull('a.reminder_sent_at')
+                        ->where('a.reminder_status', 'pending')
+                        ->select(
+                            'a.id',
+                            'a.org_id',
+                            'a.lead_id',
+                            'a.starts_at',
+                            'a.location',
+                            'l.phone'
+                        )
+                        ->get();
+
+                    foreach ($upcoming as $appt) {
+                        // No claim is consumed if phone, conversation or consent is ineligible.
+                        $conversation = $this->findEligibleConversation(
+                            (int) $org->id,
+                            (int) $appt->lead_id,
+                            (string) $appt->phone
+                        );
+
+                        if (!$conversation) {
+                            continue;
+                        }
+
+                        $claimed = DB::table('appointments')
+                            ->where('id', $appt->id)
+                            ->where('org_id', $org->id)
+                            ->whereIn('status', ['scheduled', 'confirmed'])
+                            ->whereNull('reminder_sent_at')
+                            ->where('reminder_status', 'pending')
+                            ->whereNull('reminder_attempted_at')
+                            ->update([
+                                'reminder_status' => 'processing',
+                                'reminder_attempted_at' => now(),
+                                'updated_at' => now(),
+                            ]);
+
+                        if ($claimed !== 1) {
+                            continue;
+                        }
+
+                        try {
+                            $time = Carbon::parse($appt->starts_at)->format('d M, h:i A');
+
+                            $message = $wa->sendText(
+                                $org,
+                                $conversation,
+                                "📅 Reminder: Your site visit is tomorrow at {$time}."
+                                    . ($appt->location
+                                        ? " Location: {$appt->location}"
+                                        : '')
+                                    . "\n\nReply CONFIRM to confirm or RESCHEDULE to change the time."
+                            );
+
+                            if (!$this->isConfirmedOutboundMessage(
+                                $message,
+                                (int) $org->id,
+                                (int) $conversation->id
+                            )) {
+                                throw new \RuntimeException(
+                                    'WhatsApp reminder confirmation could not be verified.'
+                                );
+                            }
+
+                            $finalized = DB::table('appointments')
+                                ->where('id', $appt->id)
+                                ->where('org_id', $org->id)
+                                ->where('reminder_status', 'processing')
+                                ->whereNotNull('reminder_attempted_at')
+                                ->whereNull('reminder_sent_at')
+                                ->update([
+                                    'reminder_status' => 'sent',
+                                    'reminder_sent_at' => now(),
+                                    'updated_at' => now(),
+                                ]);
+
+                            if ($finalized !== 1) {
+                                $this->markReminderUnknown(
+                                    (int) $org->id,
+                                    (int) $appt->id
+                                );
+
+                                Log::critical('Appointment reminder was sent but its claim could not be finalized.', [
+                                    'org_id' => $org->id,
+                                    'appointment_id' => $appt->id,
+                                ]);
+
+                                continue;
+                            }
+
+                            $remindersSent++;
+                        } catch (Throwable $e) {
+                            $this->markReminderUnknown(
+                                (int) $org->id,
+                                (int) $appt->id
+                            );
+
+                            Log::warning('Appointment reminder outcome requires review; automatic retry is disabled.', [
+                                'org_id' => $org->id,
+                                'appointment_id' => $appt->id,
+                                'exception_class' => get_class($e),
+                            ]);
+                        }
+                    }
+                }
+
+                /*
+                 * NO-SHOW DETECTION
+                 * Detection is independent of WhatsApp entitlement.
+                 * When durable recovery claims are available, the no-show
+                 * transition and unique recovery-row claim are in one transaction.
+                 */
+                $noShows = DB::table('appointments as a')
+                    ->join('leads as l', function ($join) {
+                        $join->on('l.id', '=', 'a.lead_id')
+                            ->on('l.org_id', '=', 'a.org_id');
+                    })
+                    ->where('a.org_id', $org->id)
+                    ->whereIn('a.status', ['scheduled', 'confirmed'])
+                    ->whereBetween('a.starts_at', [
+                        now()->subHours(3),
+                        now()->subMinutes(30),
+                    ])
+                    ->whereNull('a.no_show_at')
+                    ->select(
+                        'a.id',
+                        'a.org_id',
+                        'a.lead_id',
+                        'l.phone',
+                        'l.name'
+                    )
+                    ->get();
+
+                foreach ($noShows as $appt) {
+                    $conversation = $this->findEligibleConversation(
+                        (int) $org->id,
+                        (int) $appt->lead_id,
+                        (string) $appt->phone
+                    );
+
+                    $shouldAttemptRecovery = $recoveryClaimsReady
+                        && $canSendRecovery
+                        && $conversation !== null;
+
+                    try {
+                        $claimResult = DB::transaction(function () use (
+                            $org,
+                            $appt,
+                            $recoveryClaimsReady,
+                            $shouldAttemptRecovery,
+                            $conversation
+                        ) {
+                            $claimed = DB::table('appointments')
+                                ->where('id', $appt->id)
+                                ->where('org_id', $org->id)
+                                ->whereIn('status', ['scheduled', 'confirmed'])
+                                ->whereNull('no_show_at')
+                                ->update([
+                                    'status' => 'no_show',
+                                    'no_show_at' => now(),
+                                    'updated_at' => now(),
+                                ]);
+
+                            if ($claimed !== 1) {
+                                return [
+                                    'claimed' => false,
+                                    'recovery_claimed' => false,
+                                ];
+                            }
+
+                            if (!$recoveryClaimsReady) {
+                                return [
+                                    'claimed' => true,
+                                    'recovery_claimed' => false,
+                                ];
+                            }
+
+                            $inserted = DB::table('no_show_recoveries')->insertOrIgnore([
+                                'org_id' => $org->id,
+                                'appointment_id' => $appt->id,
+                                'lead_id' => $appt->lead_id,
+                                'channel' => $shouldAttemptRecovery ? 'whatsapp' : 'manual',
+                                'status' => $shouldAttemptRecovery
+                                    ? 'processing'
+                                    : 'manual_required',
+                                'attempt_number' => 1,
+                                'sent_at' => null,
+                                'created_at' => now(),
+                                'updated_at' => now(),
+                            ]);
+
+                            return [
+                                'claimed' => true,
+                                'recovery_claimed' => $inserted === 1
+                                    && $shouldAttemptRecovery,
+                            ];
+                        });
+                    } catch (Throwable $e) {
+                        Log::warning('No-show transition or recovery claim failed.', [
+                            'org_id' => $org->id,
+                            'appointment_id' => $appt->id,
+                            'exception_class' => get_class($e),
+                        ]);
+
+                        continue;
+                    }
+
+                    if (!$claimResult['claimed']) {
+                        continue;
+                    }
+
+                    $noShowsDetected++;
+
+                    // No durable unique claim means no automated recovery send.
+                    if (!$claimResult['recovery_claimed'] || !$conversation) {
+                        continue;
+                    }
+
+                    try {
+                        $firstName = trim((string) $appt->name);
+                        $greeting = $firstName !== ''
+                            ? "Hi {$firstName},"
+                            : 'Hi,';
+
+                        $message = $wa->sendText(
+                            $org,
+                            $conversation,
+                            $greeting
+                                . " we missed you at your site visit today! 😊\n\n"
+                                . "No worries — please reply RESCHEDULE and we'll find you a new time that works.\n\n"
+                                . "Or call us directly anytime."
+                        );
+
+                        if (!$this->isConfirmedOutboundMessage(
+                            $message,
+                            (int) $org->id,
+                            (int) $conversation->id
+                        )) {
+                            throw new \RuntimeException(
+                                'WhatsApp recovery confirmation could not be verified.'
+                            );
+                        }
+
+                        $finalized = DB::table('no_show_recoveries')
+                            ->where('org_id', $org->id)
+                            ->where('appointment_id', $appt->id)
+                            ->where('status', 'processing')
+                            ->update([
+                                'status' => 'sent',
+                                'sent_at' => now(),
+                                'updated_at' => now(),
+                            ]);
+
+                        if ($finalized !== 1) {
+                            $this->markRecoveryUnknown(
+                                (int) $org->id,
+                                (int) $appt->id
+                            );
+
+                            Log::critical('Appointment recovery was sent but its claim could not be finalized.', [
+                                'org_id' => $org->id,
+                                'appointment_id' => $appt->id,
+                            ]);
+
+                            continue;
+                        }
+
+                        DB::table('appointments')
+                            ->where('id', $appt->id)
+                            ->where('org_id', $org->id)
+                            ->whereNull('recovery_sent_at')
+                            ->update([
+                                'recovery_sent_at' => now(),
+                                'updated_at' => now(),
+                            ]);
+
+                        $recoveriesSent++;
+                    } catch (Throwable $e) {
+                        $this->markRecoveryUnknown(
+                            (int) $org->id,
+                            (int) $appt->id
+                        );
+
+                        Log::warning('Appointment recovery outcome requires review; automatic retry is disabled.', [
+                            'org_id' => $org->id,
+                            'appointment_id' => $appt->id,
+                            'exception_class' => get_class($e),
+                        ]);
+                    }
+                }
+            } finally {
+                $lock->release();
+            }
+        }
+
+        $this->info(
+            "Reminders confirmed: {$remindersSent}"
+            . " · No-shows detected: {$noShowsDetected}"
+            . " · Recovery messages confirmed: {$recoveriesSent}"
+        );
+
+        return self::SUCCESS;
+    }
+
+    private function findEligibleConversation(
+        int $orgId,
+        int $leadId,
+        string $phone
+    ): ?WhatsappConversation {
+        $phoneService = app(WhatsappPhoneNumberService::class);
+        $canonicalPhone = $phoneService->normalizeLeadPhone($phone);
+
+        if ($canonicalPhone === null) {
+            return null;
+        }
+
+        $conversation = WhatsappConversation::query()
+            ->where('org_id', $orgId)
+            ->where('lead_id', $leadId)
+            ->where('customer_opted_in', true)
+            ->get()
+            ->first(fn ($candidate) =>
+                $phoneService->normalizeWhatsAppId(
+                    (string) $candidate->wa_id
+                ) === $canonicalPhone
+            );
+
+        if (!$conversation) {
+            return null;
+        }
+
+        if (!$phoneService->hasVerifiedWhatsAppIdConsent(
+            $orgId,
+            (string) $conversation->wa_id
+        )) {
+            return null;
+        }
+
+        return $conversation;
+    }
+
+    private function isConfirmedOutboundMessage(
+        mixed $message,
+        int $orgId,
+        int $conversationId
+    ): bool {
+        return $message instanceof WhatsappMessage
+            && (int) $message->org_id === $orgId
+            && (int) $message->conversation_id === $conversationId
+            && $message->direction === 'outbound'
+            && is_string($message->wamid)
+            && trim($message->wamid) !== '';
+    }
+
+    private function markReminderUnknown(int $orgId, int $appointmentId): void
+    {
+        try {
+            DB::table('appointments')
+                ->where('id', $appointmentId)
+                ->where('org_id', $orgId)
+                ->where('reminder_status', 'processing')
+                ->update([
+                    'reminder_status' => 'unknown',
+                    'updated_at' => now(),
+                ]);
+        } catch (Throwable $e) {
+            Log::error('Appointment reminder claim could not be marked unknown.', [
+                'org_id' => $orgId,
+                'appointment_id' => $appointmentId,
+                'exception_class' => get_class($e),
+            ]);
+        }
+    }
+
+    private function markRecoveryUnknown(int $orgId, int $appointmentId): void
+    {
+        try {
+            DB::table('no_show_recoveries')
+                ->where('org_id', $orgId)
+                ->where('appointment_id', $appointmentId)
+                ->where('status', 'processing')
+                ->update([
+                    'status' => 'unknown',
+                    'updated_at' => now(),
+                ]);
+        } catch (Throwable $e) {
+            Log::error('Appointment recovery claim could not be marked unknown.', [
+                'org_id' => $orgId,
+                'appointment_id' => $appointmentId,
+                'exception_class' => get_class($e),
+            ]);
+        }
+    }
+}

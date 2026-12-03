@@ -1,0 +1,294 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Organization;
+use App\Models\WhatsappConversation;
+use App\Models\WhatsappMessage;
+use App\Services\WhatsappCloudService;
+use App\Services\OrganizationEntitlementService;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Throwable;
+
+class ProcessAppointmentAutomation extends Command
+{
+    protected $signature = 'crm:appointment-automation';
+
+    protected $description = 'Send consent-checked appointment reminders and detect no-shows';
+
+    public function handle(WhatsappCloudService $wa, OrganizationEntitlementService $entitlements): int
+    {
+        if (!Schema::hasTable('appointments') || !Schema::hasTable('leads')) {
+            return self::SUCCESS;
+        }
+
+        $remindersSent = 0;
+        $noShowsDetected = 0;
+        $recoveriesSent = 0;
+
+        foreach (Organization::where('is_active', true)->get() as $org) {
+            $lock = Cache::lock('crm:appt-auto-org-' . $org->id, 110);
+
+            if (!$lock->get()) {
+                continue;
+            }
+
+            try {
+                $canSendReminders = $entitlements->allows($org, 'appointment_whatsapp_reminders')
+                    && $entitlements->allowsWhatsApp($org);
+
+                $canSendRecovery = $entitlements->allows($org, 'missed_visit_whatsapp_recovery')
+                    && $entitlements->allowsWhatsApp($org);
+
+                if ($canSendReminders) {
+                    // Reminder candidates: the lead must belong to this same tenant.
+                $upcoming = DB::table('appointments as a')
+                    ->join('leads as l', function ($join) {
+                        $join->on('l.id', '=', 'a.lead_id')
+                            ->on('l.org_id', '=', 'a.org_id');
+                    })
+                    ->where('a.org_id', $org->id)
+                    ->whereIn('a.status', ['scheduled', 'confirmed'])
+                    ->whereBetween('a.starts_at', [
+                        now()->addHours(20),
+                        now()->addHours(28),
+                    ])
+                    ->whereNull('a.reminder_sent_at')
+                    ->select(
+                        'a.id',
+                        'a.org_id',
+                        'a.lead_id',
+                        'a.starts_at',
+                        'a.location',
+                        'l.phone',
+                        'l.name'
+                    )
+                    ->get();
+
+                foreach ($upcoming as $appt) {
+                    $conversation = $this->findEligibleConversation(
+                        (int) $org->id,
+                        (int) $appt->lead_id,
+                        (string) $appt->phone
+                    );
+
+                    if (!$conversation) {
+                        continue;
+                    }
+
+                    try {
+                        $time = \Carbon\Carbon::parse($appt->starts_at)
+                            ->format('d M, h:i A');
+
+                        $message = $wa->sendText(
+                            $org,
+                            $conversation,
+                            "📅 Reminder: Your site visit is tomorrow at {$time}."
+                                . ($appt->location
+                                    ? " Location: {$appt->location}"
+                                    : '')
+                                . "\n\nReply CONFIRM to confirm or RESCHEDULE to change the time."
+                        );
+
+                        if (!$this->isConfirmedOutboundMessage(
+                            $message,
+                            (int) $org->id,
+                            (int) $conversation->id
+                        )) {
+                            throw new \RuntimeException(
+                                'WhatsApp send was not confirmed.'
+                            );
+                        }
+
+                        $updated = DB::table('appointments')
+                            ->where('id', $appt->id)
+                            ->where('org_id', $org->id)
+                            ->whereNull('reminder_sent_at')
+                            ->update([
+                                'reminder_sent_at' => now(),
+                                'updated_at' => now(),
+                            ]);
+
+                        if ($updated === 1) {
+                            $remindersSent++;
+                        }
+                    } catch (Throwable $e) {
+                        Log::warning('Appointment reminder was not confirmed.', [
+                            'org_id' => $org->id,
+                            'appointment_id' => $appt->id,
+                            'exception' => get_class($e),
+                        ]);
+                    }
+                }
+
+                }
+
+                // Detect no-shows independently of whether recovery messaging works.
+                $noShows = DB::table('appointments as a')
+                    ->join('leads as l', function ($join) {
+                        $join->on('l.id', '=', 'a.lead_id')
+                            ->on('l.org_id', '=', 'a.org_id');
+                    })
+                    ->where('a.org_id', $org->id)
+                    ->whereIn('a.status', ['scheduled', 'confirmed'])
+                    ->whereBetween('a.starts_at', [
+                        now()->subHours(3),
+                        now()->subMinutes(30),
+                    ])
+                    ->whereNull('a.no_show_at')
+                    ->select(
+                        'a.id',
+                        'a.org_id',
+                        'a.lead_id',
+                        'l.phone',
+                        'l.name'
+                    )
+                    ->get();
+
+                foreach ($noShows as $appt) {
+                    // Claim this no-show once, scoped to its organization.
+                    $claimed = DB::table('appointments')
+                        ->where('id', $appt->id)
+                        ->where('org_id', $org->id)
+                        ->whereIn('status', ['scheduled', 'confirmed'])
+                        ->whereNull('no_show_at')
+                        ->update([
+                            'status' => 'no_show',
+                            'no_show_at' => now(),
+                            'updated_at' => now(),
+                        ]);
+
+                    if ($claimed !== 1) {
+                        continue;
+                    }
+
+                    $noShowsDetected++;
+
+                    $conversation = $this->findEligibleConversation(
+                        (int) $org->id,
+                        (int) $appt->lead_id,
+                        (string) $appt->phone
+                    );
+
+                    $sent = false;
+                    $failureClass = null;
+
+                    if ($conversation && $canSendRecovery) {
+                        try {
+                            $firstName = trim((string) $appt->name);
+                            $greeting = $firstName !== ''
+                                ? "Hi {$firstName},"
+                                : 'Hi,';
+
+                            $message = $wa->sendText(
+                                $org,
+                                $conversation,
+                                $greeting
+                                    . " we missed you at your site visit today! 😊\n\n"
+                                    . "No worries — please reply RESCHEDULE and we'll find you a new time that works.\n\n"
+                                    . "Or call us directly anytime."
+                            );
+
+                            $sent = $this->isConfirmedOutboundMessage(
+                                $message,
+                                (int) $org->id,
+                                (int) $conversation->id
+                            );
+
+                            if (!$sent) {
+                                throw new \RuntimeException(
+                                    'WhatsApp recovery was not confirmed.'
+                                );
+                            }
+                        } catch (Throwable $e) {
+                            $failureClass = get_class($e);
+
+                            Log::warning('Appointment recovery was not confirmed.', [
+                                'org_id' => $org->id,
+                                'appointment_id' => $appt->id,
+                                'exception' => $failureClass,
+                            ]);
+                        }
+                    }
+
+                    // Only a confirmed outbound message can set recovery_sent_at.
+                    if ($sent) {
+                        DB::table('appointments')
+                            ->where('id', $appt->id)
+                            ->where('org_id', $org->id)
+                            ->whereNull('recovery_sent_at')
+                            ->update([
+                                'recovery_sent_at' => now(),
+                                'updated_at' => now(),
+                            ]);
+
+                        $recoveriesSent++;
+                    }
+
+                    // Log truthful status; never label an unconfirmed send as sent.
+                    if (Schema::hasTable('no_show_recoveries')) {
+                        DB::table('no_show_recoveries')->insert([
+                            'org_id' => $org->id,
+                            'appointment_id' => $appt->id,
+                            'lead_id' => $appt->lead_id,
+                            'channel' => ($conversation && $canSendRecovery) ? 'whatsapp' : 'manual',
+                            'status' => $sent
+                                ? 'sent'
+                                : (($conversation && $canSendRecovery) ? 'failed' : 'manual_required'),
+                            'attempt_number' => 1,
+                            'sent_at' => $sent ? now() : null,
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                        ]);
+                    }
+                }
+            } finally {
+                $lock->release();
+            }
+        }
+
+        $this->info(
+            "Reminders confirmed: {$remindersSent}"
+            . " · No-shows detected: {$noShowsDetected}"
+            . " · Recovery messages confirmed: {$recoveriesSent}"
+        );
+
+        return self::SUCCESS;
+    }
+
+    private function findEligibleConversation(
+        int $orgId,
+        int $leadId,
+        string $phone
+    ): ?WhatsappConversation {
+        $digits = preg_replace('/\D+/', '', $phone);
+
+        if (!$digits || strlen($digits) < 7 || strlen($digits) > 20) {
+            return null;
+        }
+
+        return WhatsappConversation::query()
+            ->where('org_id', $orgId)
+            ->where('lead_id', $leadId)
+            ->where('wa_id', $digits)
+            ->where('customer_opted_in', true)
+            ->first();
+    }
+
+    private function isConfirmedOutboundMessage(
+        mixed $message,
+        int $orgId,
+        int $conversationId
+    ): bool {
+        return $message instanceof WhatsappMessage
+            && (int) $message->org_id === $orgId
+            && (int) $message->conversation_id === $conversationId
+            && $message->direction === 'outbound'
+            && is_string($message->wamid)
+            && trim($message->wamid) !== '';
+    }
+}

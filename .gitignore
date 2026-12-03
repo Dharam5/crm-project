@@ -1,0 +1,12 @@
+/vendor
+/node_modules
+/.env
+/.phpunit.cache
+/storage/*.key
+/storage/framework/cache/*
+/storage/framework/sessions/*
+/storage/framework/views/*
+/storage/logs/*
+/public/build
+/public/hot
+.phpunit.result.cache

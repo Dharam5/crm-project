@@ -1,0 +1,552 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Organization;
+use App\Models\WhatsappConversation;
+use App\Models\WhatsappMessage;
+use App\Services\WhatsappCloudService;
+use App\Services\OrganizationEntitlementService;
+use App\Services\WhatsappPhoneNumberService;
+use Carbon\Carbon;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+
+class ProcessWhatsappJourneys extends Command
+{
+    protected $signature = 'crm:whatsapp-journeys {--limit=50}';
+    protected $description = 'Process due WhatsApp journey step executions safely per organization';
+
+    public function handle(WhatsappCloudService $wa): int
+    {
+        if (!Schema::hasTable('automation_step_executions')) {
+            $this->warn('WhatsApp journey tables are not available.');
+            return self::SUCCESS;
+        }
+
+        $limit = max(1, min(200, (int) $this->option('limit')));
+        $processed = 0;
+
+        foreach (Organization::where('is_active', true)->get() as $org) {
+            $lock = Cache::lock('crm:wa-journey-org-' . $org->id, 110);
+
+            if (!$lock->get()) {
+                continue;
+            }
+
+            try {
+                $entitlements = app(OrganizationEntitlementService::class);
+
+                if (
+                    !$entitlements->allows($org, 'whatsapp_journeys') ||
+                    !$entitlements->allowsWhatsApp($org)
+                ) {
+                    $this->suspendOrganizationJourneys(
+                        (int) $org->id,
+                        'WhatsApp journey entitlement or automation switch is disabled.'
+                    );
+                    continue;
+                }
+
+                $cfg = $org->whatsapp_config ?? [];
+
+                if (
+                    !is_array($cfg) ||
+                    empty($cfg['access_token']) ||
+                    empty($cfg['phone_number_id'])
+                ) {
+                    continue;
+                }
+
+                $due = DB::table('automation_step_executions as e')
+                    ->join('automation_enrollments as en', 'en.id', '=', 'e.enrollment_id')
+                    ->join('automation_journeys as j', 'j.id', '=', 'en.journey_id')
+                    ->join('automation_journey_steps as s', 's.id', '=', 'e.step_id')
+                    ->join('leads as l', 'l.id', '=', 'en.lead_id')
+                    ->where('e.org_id', $org->id)
+                    ->where('en.org_id', $org->id)
+                    ->where('j.org_id', $org->id)
+                    ->where('l.org_id', $org->id)
+                    ->whereColumn('en.journey_id', 'j.id')
+                    ->whereColumn('s.journey_id', 'j.id')
+                    ->where('j.is_active', true)
+                    ->where('en.status', 'active')
+                    ->where('e.status', 'pending')
+                    ->where('e.scheduled_at', '<=', now())
+                    ->where('s.channel', 'whatsapp')
+                    ->select([
+                        'e.id as exec_id',
+                        'e.org_id as execution_org_id',
+                        'e.enrollment_id',
+                        'e.step_id',
+                        'e.scheduled_at',
+                        'en.journey_id',
+                        'en.lead_id',
+                        'en.created_at as enrollment_created_at',
+                        's.template_name',
+                        's.template_params',
+                        's.fallback_text',
+                        's.step_number',
+                        's.media_path',
+                        's.media_type',
+                        's.media_original_name',
+                        's.media_mime_type',
+                        's.media_size',
+                        's.stop_on_reply',
+                        's.requires_opt_in',
+                        'l.phone',
+                        'l.lead_status',
+                    ])
+                    ->orderBy('e.scheduled_at')
+                    ->limit($limit)
+                    ->get();
+
+                foreach ($due as $exec) {
+                    if ($processed >= $limit) {
+                        break 2;
+                    }
+
+                    // All updates below are scoped to this organization.
+                    $claimed = DB::table('automation_step_executions')
+                        ->where('id', $exec->exec_id)
+                        ->where('org_id', $org->id)
+                        ->where('status', 'pending')
+                        ->update([
+                            'status' => 'processing',
+                            'updated_at' => now(),
+                        ]);
+
+                    if ($claimed !== 1) {
+                        continue;
+                    }
+
+                    // Stop converted or disqualified leads.
+                    if (in_array($exec->lead_status, ['booked', 'not_qualified'], true)) {
+                        $this->skipExecution(
+                            $org->id,
+                            $exec->exec_id,
+                            'Lead is booked or disqualified.'
+                        );
+
+                        $this->stopEnrollment(
+                            $org->id,
+                            $exec->enrollment_id,
+                            $exec->journey_id,
+                            'Lead converted or disqualified.'
+                        );
+
+                        continue;
+                    }
+
+                    // Resolve a conversation through this tenant's own lead.
+                    $phoneService = app(WhatsappPhoneNumberService::class);
+                    $canonicalLeadPhone = $phoneService->normalizeLeadPhone((string) $exec->phone);
+
+                    if ($canonicalLeadPhone === null) {
+                        $reason = 'Lead phone number is invalid.';
+                        $this->skipExecution($org->id, $exec->exec_id, $reason);
+                        $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                        continue;
+                    }
+
+                    $conversation = WhatsappConversation::query()
+                        ->where('org_id', $org->id)
+                        ->where('lead_id', $exec->lead_id)
+                        ->get()
+                        ->first(fn ($candidate) =>
+                            $phoneService->normalizeWhatsAppId((string) $candidate->wa_id) === $canonicalLeadPhone
+                        );
+
+                    if (!$conversation) {
+                        $reason = 'No matching WhatsApp conversation exists for this organization and lead.';
+                        $this->skipExecution($org->id, $exec->exec_id, $reason);
+                        $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                        continue;
+                    }
+
+                    // Verified consent is mandatory for every journey message.
+                    $consent = $phoneService->hasVerifiedWhatsAppIdConsent(
+                        (int) $org->id,
+                        (string) $conversation->wa_id
+                    );
+
+                    if (!$conversation->customer_opted_in || !$consent) {
+                        $this->skipExecution(
+                            $org->id,
+                            $exec->exec_id,
+                            'Verified WhatsApp consent is unavailable.'
+                        );
+
+                        $this->stopEnrollment(
+                            $org->id,
+                            $exec->enrollment_id,
+                            $exec->journey_id,
+                            'Verified WhatsApp consent is unavailable.'
+                        );
+
+                        continue;
+                    }
+
+                    // Stop after any inbound customer reply received after enrollment.
+                    // This also catches a reply received before the first journey message.
+                    if ($exec->stop_on_reply) {
+                        $customerReplied = DB::table('whatsapp_messages')
+                            ->where('org_id', $org->id)
+                            ->where('conversation_id', $conversation->id)
+                            ->where('direction', 'inbound')
+                            ->where('created_at', '>=', $exec->enrollment_created_at)
+                            ->exists();
+
+                        if ($customerReplied) {
+                            $reason = 'Customer replied after journey enrollment.';
+                            $this->skipExecution(
+                                $org->id,
+                                $exec->exec_id,
+                                $reason
+                            );
+
+                            $this->stopEnrollment(
+                                $org->id,
+                                $exec->enrollment_id,
+                                $exec->journey_id,
+                                $reason
+                            );
+
+                            continue;
+                        }
+                    }
+
+                    try {
+                        $message = null;
+
+                        if (!empty($exec->template_name)) {
+                            // Only an empty component list is supported until
+                            // a documented template parameter format is defined.
+                            $params = $exec->template_params;
+
+                            if (is_string($params)) {
+                                $params = json_decode($params, true);
+
+                                if (json_last_error() !== JSON_ERROR_NONE) {
+                                    $reason = 'Template parameters contain invalid JSON.';
+                                    $this->skipExecution($org->id, $exec->exec_id, $reason);
+                                    $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                                    continue;
+                                }
+                            }
+
+                            if ($params === null) {
+                                $params = [];
+                            }
+
+                            if (!is_array($params) || !empty($params)) {
+                                $reason = 'Dynamic template parameters are not configured in a supported format.';
+                                $this->skipExecution($org->id, $exec->exec_id, $reason);
+                                $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                                continue;
+                            }
+
+                            $hasMediaPath = is_string($exec->media_path)
+                                && trim($exec->media_path) !== '';
+
+                            $hasAnyMediaData = $hasMediaPath
+                                || $exec->media_path !== null
+                                || $exec->media_type !== null
+                                || $exec->media_original_name !== null
+                                || $exec->media_mime_type !== null
+                                || $exec->media_size !== null;
+
+                            if ($hasMediaPath) {
+                                if (
+                                    !is_string($exec->media_type) ||
+                                    !in_array($exec->media_type, ['image', 'video', 'document'], true) ||
+                                    !is_string($exec->media_original_name) ||
+                                    trim($exec->media_original_name) === '' ||
+                                    !is_string($exec->media_mime_type) ||
+                                    !is_numeric($exec->media_size) ||
+                                    (int) $exec->media_size < 1 ||
+                                    !is_numeric($exec->step_number)
+                                ) {
+                                    $reason = 'Journey attachment metadata is incomplete or invalid.';
+                                    $this->skipExecution($org->id, $exec->exec_id, $reason);
+                                    $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                                    continue;
+                                }
+
+                                $message = $wa->sendTemplateWithJourneyMedia(
+                                    $org,
+                                    $conversation,
+                                    $exec->template_name,
+                                    'en',
+                                    (int) $exec->journey_id,
+                                    (int) $exec->step_number,
+                                    $exec->media_path,
+                                    $exec->media_type,
+                                    $exec->media_mime_type,
+                                    $exec->media_original_name,
+                                    (int) $exec->media_size
+                                );
+                            } elseif ($hasAnyMediaData) {
+                                $reason = 'Journey attachment metadata exists without a valid private file path.';
+                                $this->skipExecution($org->id, $exec->exec_id, $reason);
+                                $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                                continue;
+                            } else {
+                                $message = $wa->sendTemplate(
+                                    $org,
+                                    $conversation,
+                                    $exec->template_name,
+                                    'en',
+                                    []
+                                );
+                            }
+                        } elseif (
+                            $exec->media_path !== null ||
+                            $exec->media_type !== null ||
+                            $exec->media_original_name !== null ||
+                            $exec->media_mime_type !== null ||
+                            $exec->media_size !== null
+                        ) {
+                            $reason = 'Journey attachment is configured without an approved template.';
+                            $this->skipExecution($org->id, $exec->exec_id, $reason);
+                            $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                            continue;
+                        } else {
+                            $reason = 'No approved WhatsApp template is configured; fallback text is internal draft only.';
+                            $this->skipExecution($org->id, $exec->exec_id, $reason);
+                            $this->stopEnrollment($org->id, $exec->enrollment_id, $exec->journey_id, $reason);
+                            continue;
+                        }
+
+                        // Never record success without a confirmed message
+                        // model belonging to this tenant and conversation.
+                        if (
+                            !$message instanceof WhatsappMessage ||
+                            (int) $message->org_id !== (int) $org->id ||
+                            (int) $message->conversation_id !== (int) $conversation->id ||
+                            $message->direction !== 'outbound' ||
+                            !is_string($message->wamid) ||
+                            trim($message->wamid) === ''
+                        ) {
+                            throw new \RuntimeException('WhatsApp message confirmation failed.');
+                        }
+
+                        $updated = DB::table('automation_step_executions')
+                            ->where('id', $exec->exec_id)
+                            ->where('org_id', $org->id)
+                            ->where('status', 'processing')
+                            ->update([
+                                'status' => 'sent',
+                                'executed_at' => now(),
+                                'wa_message_id' => trim($message->wamid),
+                                'error_message' => null,
+                                'updated_at' => now(),
+                            ]);
+
+                        if ($updated !== 1) {
+                            Log::critical('WhatsApp journey execution could not be finalized after sending.', [
+                                'org_id' => $org->id,
+                                'execution_id' => $exec->exec_id,
+                            ]);
+                            continue;
+                        }
+
+                        $this->syncEnrollmentProgress(
+                            $org->id,
+                            $exec->enrollment_id,
+                            $exec->journey_id
+                        );
+
+                        $processed++;
+                    } catch (\Throwable $e) {
+                        // Do not store provider response bodies or secrets.
+                        Log::warning('WhatsApp journey step failed.', [
+                            'org_id' => $org->id,
+                            'execution_id' => $exec->exec_id,
+                            'exception_class' => get_class($e),
+                        ]);
+
+                        DB::table('automation_step_executions')
+                            ->where('id', $exec->exec_id)
+                            ->where('org_id', $org->id)
+                            ->where('status', 'processing')
+                            ->update([
+                                'status' => 'failed',
+                                'executed_at' => now(),
+                                'error_message' => 'WhatsApp message could not be sent. Check integration and consent status.',
+                                'updated_at' => now(),
+                            ]);
+
+                        $this->stopEnrollment(
+                            $org->id,
+                            $exec->enrollment_id,
+                            $exec->journey_id,
+                            'A WhatsApp journey message failed. Remaining messages were stopped.',
+                            'failed'
+                        );
+                    }
+                }
+            } finally {
+                $lock->release();
+            }
+        }
+
+        $this->info("WhatsApp journey messages successfully processed: {$processed}");
+
+        return self::SUCCESS;
+    }
+
+    private function suspendOrganizationJourneys(int $orgId, string $reason): void
+    {
+        DB::transaction(function () use ($orgId, $reason) {
+            DB::table('automation_step_executions')
+                ->where('org_id', $orgId)
+                ->where('status', 'pending')
+                ->whereIn('enrollment_id', function ($query) use ($orgId) {
+                    $query->select('e.id')
+                        ->from('automation_enrollments as e')
+                        ->join('automation_journeys as j', 'j.id', '=', 'e.journey_id')
+                        ->where('e.org_id', $orgId)
+                        ->where('j.org_id', $orgId)
+                        ->where('j.journey_type', 'whatsapp_nurture')
+                        ->where('e.status', 'active');
+                })
+                ->whereIn('step_id', function ($query) use ($orgId) {
+                    $query->select('s.id')
+                        ->from('automation_journey_steps as s')
+                        ->join('automation_journeys as j', 'j.id', '=', 's.journey_id')
+                        ->where('j.org_id', $orgId)
+                        ->where('j.journey_type', 'whatsapp_nurture')
+                        ->where('s.channel', 'whatsapp');
+                })
+                ->update([
+                    'status' => 'suspended',
+                    'error_message' => $reason,
+                    'updated_at' => now(),
+                ]);
+
+            DB::table('automation_enrollments')
+                ->where('org_id', $orgId)
+                ->where('status', 'active')
+                ->whereIn('journey_id', function ($query) use ($orgId) {
+                    $query->select('id')
+                        ->from('automation_journeys')
+                        ->where('org_id', $orgId)
+                        ->where('journey_type', 'whatsapp_nurture');
+                })
+                ->update([
+                    'status' => 'suspended',
+                    'stopped_at' => now(),
+                    'stop_reason' => $reason,
+                    'next_run_at' => null,
+                    'updated_at' => now(),
+                ]);
+        });
+    }
+
+    private function skipExecution(int $orgId, int $executionId, string $reason): void
+    {
+        DB::table('automation_step_executions')
+            ->where('id', $executionId)
+            ->where('org_id', $orgId)
+            ->where('status', 'processing')
+            ->update([
+                'status' => 'skipped',
+                'executed_at' => now(),
+                'error_message' => $reason,
+                'updated_at' => now(),
+            ]);
+    }
+
+    private function syncEnrollmentProgress(
+        int $orgId,
+        int $enrollmentId,
+        int $journeyId
+    ): void {
+        try {
+            $successful = DB::table('automation_step_executions')
+                ->where('org_id', $orgId)
+                ->where('enrollment_id', $enrollmentId)
+                ->whereIn('status', ['sent', 'delivered'])
+                ->count();
+
+            $nextScheduled = DB::table('automation_step_executions')
+                ->where('org_id', $orgId)
+                ->where('enrollment_id', $enrollmentId)
+                ->where('status', 'pending')
+                ->min('scheduled_at');
+
+            $processingCount = DB::table('automation_step_executions')
+                ->where('org_id', $orgId)
+                ->where('enrollment_id', $enrollmentId)
+                ->where('status', 'processing')
+                ->count();
+
+            $fields = [
+                'current_step' => $successful,
+                'next_run_at' => $nextScheduled,
+                'updated_at' => now(),
+            ];
+
+            if ($nextScheduled === null && $processingCount === 0) {
+                $fields['status'] = 'completed';
+                $fields['stop_reason'] = null;
+            }
+
+            DB::table('automation_enrollments')
+                ->where('id', $enrollmentId)
+                ->where('org_id', $orgId)
+                ->where('journey_id', $journeyId)
+                ->where('status', 'active')
+                ->update($fields);
+        } catch (\Throwable $e) {
+            // The execution is already marked sent. Never undo it or retry it.
+            Log::warning('WhatsApp journey progress synchronization failed.', [
+                'org_id' => $orgId,
+                'enrollment_id' => $enrollmentId,
+                'exception_class' => get_class($e),
+            ]);
+        }
+    }
+
+    private function stopEnrollment(
+        int $orgId,
+        int $enrollmentId,
+        int $journeyId,
+        string $reason,
+        string $status = 'stopped'
+    ): void {
+        if (!in_array($status, ['stopped', 'failed'], true)) {
+            $status = 'stopped';
+        }
+
+        DB::transaction(function () use ($orgId, $enrollmentId, $journeyId, $reason, $status) {
+            DB::table('automation_enrollments')
+                ->where('id', $enrollmentId)
+                ->where('org_id', $orgId)
+                ->where('journey_id', $journeyId)
+                ->where('status', 'active')
+                ->update([
+                    'status' => $status,
+                    'stopped_at' => now(),
+                    'stop_reason' => $reason,
+                    'next_run_at' => null,
+                    'updated_at' => now(),
+                ]);
+
+            DB::table('automation_step_executions')
+                ->where('org_id', $orgId)
+                ->where('enrollment_id', $enrollmentId)
+                ->where('status', 'pending')
+                ->update([
+                    'status' => 'skipped',
+                    'executed_at' => now(),
+                    'error_message' => $reason,
+                    'updated_at' => now(),
+                ]);
+        });
+    }
+}
